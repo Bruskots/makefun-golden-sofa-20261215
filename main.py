@@ -5,19 +5,24 @@ Draws one editorial cartoon: a golden retriever sitting proudly in the
 middle of an exploded sofa cushion, white fluff everywhere, one paw raised
 in a calm "stop" gesture, insisting the cushion started it.
 
-Output: /output/entry.png (1024x1024), falling back to ./entry.png locally
-when /output cannot be created.
+Pure Python standard library only -- no Pillow, no font files, no assets.
+A small scanline rasterizer renders at 2x supersampling, box-downsamples
+to 1024x1024, and a hand-rolled PNG encoder (zlib/struct) writes the file.
+Text is drawn with a tiny vector stroke font defined below.
+
+Output: $MAKEFUN_OUTPUT_DIR/entry.png, else /output/entry.png, falling
+back to ./entry.png locally when /output cannot be created.
 """
 
-import glob
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFont
-
-S = 3  # supersampling factor; everything is authored in 1024-space
+S = 2  # supersampling factor; everything is authored in 1024-space
 W = 1024
+SS = W * S
 
 INK = (38, 44, 54)
 WALL = (255, 241, 205)
@@ -40,18 +45,15 @@ CREAM = (255, 238, 205)
 NOSE = (52, 40, 44)
 COLLAR = (214, 64, 58)
 TAG = (250, 199, 64)
-BURST = (255, 214, 110)
+BURST = (255, 228, 158)
 
 
-def sc(v):
-    return v * S
+def solid(color):
+    """Drop any alpha (pre-blended palette colours are used instead)."""
+    return color[:3] if color else None
 
 
-def pts(points):
-    return [(sc(x), sc(y)) for x, y in points]
-
-
-def smooth_closed(points, samples=14):
+def smooth_closed(points, samples=10):
     """Catmull-Rom spline through points, closed, for organic shapes."""
     out = []
     n = len(points)
@@ -79,7 +81,7 @@ def smooth_closed(points, samples=14):
     return out
 
 
-def smooth_open(points, samples=16):
+def smooth_open(points, samples=12):
     padded = [points[0]] + list(points) + [points[-1]]
     out = []
     for i in range(1, len(padded) - 2):
@@ -104,49 +106,158 @@ def smooth_open(points, samples=16):
     return out
 
 
+def _arc_pts(cx, cy, rx, ry, a0, a1, steps=36):
+    return [
+        (cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+         cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)))
+        for i in range(steps + 1)
+    ]
+
+
+# Tiny vector stroke font: glyphs as polylines in a unit box (y down).
+FONT = {
+    "A": [[(0, 1), (0.5, 0), (1, 1)], [(0.22, 0.66), (0.78, 0.66)]],
+    "C": [_arc_pts(0.52, 0.5, 0.46, 0.5, -52, -308, 28)],
+    "D": [[(0, 1), (0, 0), (0.52, 0), (0.9, 0.2), (1, 0.5),
+           (0.9, 0.8), (0.52, 1), (0, 1)]],
+    "E": [[(1, 0), (0, 0), (0, 1), (1, 1)], [(0, 0.5), (0.8, 0.5)]],
+    "H": [[(0, 0), (0, 1)], [(1, 0), (1, 1)], [(0, 0.5), (1, 0.5)]],
+    "I": [[(0.15, 0), (0.85, 0)], [(0.5, 0), (0.5, 1)],
+          [(0.15, 1), (0.85, 1)]],
+    "N": [[(0, 1), (0, 0), (1, 1), (1, 0)]],
+    "O": [_arc_pts(0.5, 0.5, 0.48, 0.5, 0, 360, 36)],
+    "R": [[(0, 1), (0, 0), (0.58, 0), (0.94, 0.16), (0.94, 0.38),
+           (0.58, 0.55), (0, 0.55)], [(0.54, 0.55), (1, 1)]],
+    "S": [[(0.86, 0.16), (0.62, 0.0), (0.3, 0.05), (0.13, 0.26),
+           (0.3, 0.45), (0.7, 0.55), (0.88, 0.75), (0.7, 0.97),
+           (0.35, 1.0), (0.13, 0.88)]],
+    "T": [[(0, 0), (1, 0)], [(0.5, 0), (0.5, 1)]],
+    "U": [[(0, 0), (0, 0.68), (0.24, 1), (0.76, 1), (1, 0.68), (1, 0)]],
+    "?": [[(0.2, 0.26), (0.36, 0.05), (0.66, 0.0), (0.86, 0.2),
+           (0.7, 0.45), (0.5, 0.56), (0.5, 0.72)]],
+}
+
+
 class Canvas:
-    def __init__(self):
-        self.img = Image.new("RGB", (W * S, W * S), WALL)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+    """RGB framebuffer at SSxSS with scanline shape fills."""
+
+    def __init__(self, bg=WALL):
+        self.buf = bytearray(bytes(bg) * (SS * SS))
+
+    # -- low level -----------------------------------------------------
+    def _span(self, y, x0, x1, rgb):
+        if y < 0 or y >= SS:
+            return
+        x0 = max(0, x0)
+        x1 = min(SS - 1, x1)
+        if x1 < x0:
+            return
+        off = (y * SS + x0) * 3
+        self.buf[off:off + (x1 - x0 + 1) * 3] = bytes(rgb) * (x1 - x0 + 1)
+
+    def _fill_poly_ss(self, pts, rgb):
+        """Even-odd scanline fill; pts already in supersampled space."""
+        ys = [p[1] for p in pts]
+        y_lo = max(0, int(math.floor(min(ys))))
+        y_hi = min(SS - 1, int(math.ceil(max(ys))))
+        edges = []
+        n = len(pts)
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            if y1 != y2:
+                edges.append((x1, y1, x2, y2))
+        for y in range(y_lo, y_hi + 1):
+            yc = y + 0.5
+            xs = []
+            for x1, y1, x2, y2 in edges:
+                if (y1 <= yc < y2) or (y2 <= yc < y1):
+                    xs.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self._span(y, int(math.ceil(xs[i] - 0.5)),
+                           int(math.floor(xs[i + 1] - 0.5)), rgb)
+
+    def _fill_ellipse_ss(self, cx, cy, rx, ry, rgb):
+        y_lo = max(0, int(math.floor(cy - ry)))
+        y_hi = min(SS - 1, int(math.ceil(cy + ry)))
+        for y in range(y_lo, y_hi + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self._span(y, int(math.ceil(cx - dx - 0.5)),
+                       int(math.floor(cx + dx - 0.5)), rgb)
+
+    def _stroke_ss(self, pts, rgb, width_ss, closed=False):
+        """Thick polyline: a quad per segment plus a disc at each joint."""
+        seq = list(pts) + ([pts[0]] if closed else [])
+        half = width_ss / 2.0
+        for (x1, y1), (x2, y2) in zip(seq, seq[1:]):
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx, ny = -dy / length * half, dx / length * half
+            self._fill_poly_ss(
+                [(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+                 (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], rgb)
+        for x, y in seq:
+            self._fill_ellipse_ss(x, y, half, half, rgb)
+
+    # -- authored-space (1024) API ------------------------------------
+    def rect(self, box, fill):
+        x0, y0, x1, y1 = (int(round(v * S)) for v in box)
+        for y in range(max(0, y0), min(SS, y1)):
+            self._span(y, x0, x1 - 1, solid(fill))
 
     def poly(self, points, fill, outline=INK, width=6):
-        self.d.polygon(pts(points), fill=fill)
+        pts = [(x * S, y * S) for x, y in points]
+        if fill:
+            self._fill_poly_ss(pts, solid(fill))
         if outline and width:
-            self.d.line(
-                pts(points + [points[0]]),
-                fill=outline,
-                width=sc(width),
-                joint="curve",
-            )
+            self._stroke_ss(pts, solid(outline), width * S, closed=True)
 
     def blob(self, points, fill, outline=INK, width=6):
         self.poly(smooth_closed(points), fill, outline, width)
 
     def ellipse(self, box, fill, outline=INK, width=6):
-        b = [sc(v) for v in box]
-        self.d.ellipse(b, fill=fill)
+        cx = (box[0] + box[2]) / 2 * S
+        cy = (box[1] + box[3]) / 2 * S
+        rx = abs(box[2] - box[0]) / 2 * S
+        ry = abs(box[3] - box[1]) / 2 * S
+        if fill:
+            self._fill_ellipse_ss(cx, cy, rx, ry, solid(fill))
         if outline and width:
-            self.d.ellipse(b, outline=outline, width=sc(width))
+            pts = _arc_pts(cx, cy, rx, ry, 0, 360, 64)
+            self._stroke_ss(pts, solid(outline), width * S, closed=True)
 
     def circle(self, x, y, r, fill, outline=INK, width=5):
         self.ellipse([x - r, y - r, x + r, y + r], fill, outline, width)
 
     def rrect(self, box, radius, fill, outline=INK, width=6):
-        b = [sc(v) for v in box]
-        self.d.rounded_rectangle(b, radius=sc(radius), fill=fill)
-        if outline and width:
-            self.d.rounded_rectangle(
-                b, radius=sc(radius), outline=outline, width=sc(width)
-            )
+        x0, y0, x1, y1 = box
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        pts = []
+        for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                           (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+            pts += _arc_pts(cx, cy, r, r, a0, a0 + 90, 12)
+        self.poly(pts, fill, outline, width)
 
     def line(self, points, fill=INK, width=6, smooth=True):
         p = smooth_open(points) if smooth and len(points) > 2 else points
-        self.d.line(pts(p), fill=fill, width=sc(width), joint="curve")
-        for x, y in (p[0], p[-1]):
-            self.circle(x, y, width / 2, fill, outline=None, width=0)
+        pts = [(x * S, y * S) for x, y in p]
+        self._stroke_ss(pts, solid(fill), width * S)
 
     def arc(self, box, start, end, fill=INK, width=6):
-        self.d.arc([sc(v) for v in box], start, end, fill=fill, width=sc(width))
+        cx = (box[0] + box[2]) / 2
+        cy = (box[1] + box[3]) / 2
+        rx = abs(box[2] - box[0]) / 2
+        ry = abs(box[3] - box[1]) / 2
+        steps = max(8, int(abs(end - start) / 6))
+        pts = [(x * S, y * S)
+               for x, y in _arc_pts(cx, cy, rx, ry, start, end, steps)]
+        self._stroke_ss(pts, solid(fill), width * S)
 
     def puff(self, x, y, r, shade=True):
         """One cottony fluff ball: overlapping lobes, pale blue underside."""
@@ -164,33 +275,64 @@ class Canvas:
             self.arc([x - 0.5 * r, y - 0.05 * r, x + 0.35 * r, y + 0.75 * r],
                      20, 150, fill=FLUFF_SHADE, width=4)
 
-    def font(self, size):
-        candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        ]
-        candidates += sorted(glob.glob("/usr/share/fonts/**/DejaVuSans-Bold.ttf",
-                                       recursive=True))
-        candidates += sorted(glob.glob("/usr/share/fonts/**/*Sans*Bold*.ttf",
-                                       recursive=True))
-        for path in candidates:
-            if os.path.exists(path):
-                return ImageFont.truetype(path, sc(size))
-        return ImageFont.load_default()
+    def text(self, xy, s, size, fill=INK):
+        """Centred bold stroke-font text; size is cap height in px."""
+        advance = size * 0.86
+        glyph_w = size * 0.58
+        total = advance * len(s) - (advance - glyph_w)
+        x = xy[0] - total / 2
+        top = xy[1] - size / 2
+        stroke = max(3.0, size * 0.17)
+        for ch in s:
+            if ch == ".":
+                self.circle(x + glyph_w / 2, top + size - stroke / 2,
+                            stroke * 0.62, fill, outline=None, width=0)
+            elif ch in FONT:
+                for stroke_pts in FONT[ch]:
+                    pts = [(x + gx * glyph_w, top + gy * size)
+                           for gx, gy in stroke_pts]
+                    self.line(pts, fill=fill, width=stroke, smooth=False)
+                if ch == "?":
+                    self.circle(x + glyph_w / 2, top + size - stroke / 2,
+                                stroke * 0.62, fill, outline=None, width=0)
+            x += advance
 
-    def text(self, xy, s, size, fill=INK, anchor="mm"):
-        self.d.text((sc(xy[0]), sc(xy[1])), s, font=self.font(size),
-                    fill=fill, anchor=anchor)
+    # -- output ---------------------------------------------------------
+    def to_png_bytes(self):
+        """Box-downsample SS->W and encode a truecolour PNG."""
+        src = self.buf
+        raw = bytearray()
+        row_len = SS * 3
+        for y in range(W):
+            raw.append(0)  # filter: none
+            top = (2 * y) * row_len
+            bot = top + row_len
+            for x in range(W):
+                i = top + 6 * x
+                j = bot + 6 * x
+                raw.append((src[i] + src[i + 3] + src[j] + src[j + 3] + 2) >> 2)
+                raw.append((src[i + 1] + src[i + 4] + src[j + 1]
+                            + src[j + 4] + 2) >> 2)
+                raw.append((src[i + 2] + src[i + 5] + src[j + 2]
+                            + src[j + 5] + 2) >> 2)
+
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", W, W, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + chunk(b"IEND", b""))
 
 
 def draw_room(c):
-    # wall with a soft vignette band and wainscot line
-    c.d.rectangle([0, 0, sc(W), sc(858)], fill=WALL)
-    c.d.rectangle([0, sc(800), sc(W), sc(858)], fill=WALL_SHADE)
+    # wall with a wainscot band
+    c.rect([0, 0, W, 858], WALL)
+    c.rect([0, 800, W, 858], WALL_SHADE)
     c.line([(0, 800), (W, 800)], fill=(224, 196, 150), width=5, smooth=False)
     # floor planks
-    c.d.rectangle([0, sc(858), sc(W), sc(W)], fill=FLOOR)
+    c.rect([0, 858, W, W], FLOOR)
     for y in (892, 928, 966, 1002):
         c.line([(0, y), (W, y)], fill=FLOOR_DARK, width=4, smooth=False)
     for x, y in ((180, 858), (520, 892), (840, 858), (330, 928),
@@ -228,7 +370,7 @@ def draw_burst(c):
             (cx + r2 * math.cos(a), cy + r2 * math.sin(a)),
             (cx + r1 * math.cos(a + spread), cy + r1 * math.sin(a + spread)),
         ]
-        c.poly(p, BURST + (120,), outline=None, width=0)
+        c.poly(p, BURST, outline=None, width=0)
 
 
 def draw_sofa(c):
@@ -241,8 +383,7 @@ def draw_sofa(c):
     # intact left back cushion, smugly untouched
     c.rrect([150, 408, 452, 668], 46, SOFA_LIGHT, width=7)
     c.rrect([178, 434, 424, 642], 36, None, outline=SOFA_DARK, width=4)
-    for x, y in ((300, 538),):
-        c.circle(x, y, 10, SOFA_DARK, outline=None, width=0)
+    c.circle(300, 538, 10, SOFA_DARK, outline=None, width=0)
     # right back cushion: burst open, cover flaps peeled back. The hole
     # sits high and wide so it reads even behind the raised paw.
     c.rrect([572, 408, 874, 668], 46, SOFA_LIGHT, width=7)
@@ -255,8 +396,9 @@ def draw_sofa(c):
     flap2 = [(800, 578), (836, 628), (744, 638), (752, 578)]
     c.poly(flap2, SOFA_DARK, width=5)
     # pale inner lining showing along the torn edge
-    c.line([(722, 424), (768, 472), (834, 446)], fill=CREAM, width=6)
-    c.line([(852, 530), (800, 578)], fill=CREAM, width=6)
+    c.line([(722, 424), (768, 472), (834, 446)], fill=CREAM, width=6,
+           smooth=False)
+    c.line([(852, 530), (800, 578)], fill=CREAM, width=6, smooth=False)
     # stuffing spilling from the hole, sparse enough that the dark
     # burst cavity itself stays readable
     for x, y, r in ((782, 548, 40), (720, 592, 34), (820, 492, 26)):
@@ -289,7 +431,7 @@ def draw_sofa(c):
              (88, 606)]
     c.poly(cover, (46, 150, 142), width=6)
     c.line([(196, 500), (238, 560), (204, 600), (240, 646), (196, 700)],
-           fill=CREAM, width=6)
+           fill=CREAM, width=6, smooth=False)
     for x, y in ((150, 580), (168, 660), (140, 720)):
         c.line([(x, y), (x + 26, y + 8)], fill=SOFA_LIGHT, width=5)
     c.puff(168, 540, 34)
@@ -439,14 +581,11 @@ def draw_dog(c):
         c.arc([cx - 33, 274, cx + 33, 330], 18, 162, width=7)
         # the smug lid line itself, resting across the top of the eye
         c.arc([cx - 34, 282, cx + 34, 338], 205, 335, width=6)
-    # no brows: the fluff wig covers his forehead, which is exactly
-    # how he likes it
     # cheek blush of pure innocence
     c.ellipse([398, 372, 448, 402], (244, 164, 120), outline=None, width=0)
     c.ellipse([576, 372, 626, 402], (244, 164, 120), outline=None, width=0)
 
-    # collar + tag, freshly polished for the press conference: a curved
-    # band hugging the neck, mostly hidden by chin fluff
+    # collar + tag, freshly polished for the press conference
     c.blob([(438, 458), (512, 486), (586, 458), (578, 498), (512, 522),
             (446, 498)], COLLAR, width=6)
     c.circle(512, 532, 23, TAG, width=5)
@@ -469,8 +608,8 @@ def draw_bubble(c):
     c.poly(tail, FLUFF, outline=None, width=0)
     c.line([(596, 174), (640, 286)], width=6)
     c.line([(640, 286), (668, 188)], width=6)
-    c.text((369, 80), "THE CUSHION", 64)
-    c.text((369, 142), "STARTED IT.", 64)
+    c.text((369, 80), "THE CUSHION", 57)
+    c.text((369, 142), "STARTED IT.", 57)
 
 
 def main():
@@ -486,15 +625,18 @@ def main():
         c.puff(x, y, r)
     draw_bubble(c)
 
-    img = c.img.resize((W, W), Image.LANCZOS)
+    png = c.to_png_bytes()
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     try:
-        os.makedirs("/output", exist_ok=True)
-        out = "/output/entry.png"
-        img.save(out, optimize=True)
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "entry.png")
+        with open(out, "wb") as fh:
+            fh.write(png)
     except OSError:
         out = os.path.join(os.getcwd(), "entry.png")
-        img.save(out, optimize=True)
-    print(out, img.size, os.path.getsize(out))
+        with open(out, "wb") as fh:
+            fh.write(png)
+    print(out, (W, W), len(png))
 
 
 if __name__ == "__main__":
